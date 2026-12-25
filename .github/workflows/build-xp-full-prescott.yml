@@ -46,38 +46,68 @@ jobs:
             git clone --depth 1 https://github.com/mxe/mxe.git "$MXE_DIR"
           fi
 
-          # Repor gcc.mk antes de aplicar o patch (idempotente com cache/re-runs)
-          git -C "$MXE_DIR" checkout -- src/gcc.mk
+          # Repõe apenas ficheiros .mk rastreados (não afecta settings.mk, usr/, pkg/ nem log/)
+          git -C "$MXE_DIR" checkout -- '*.mk'
 
-          python3 - "$MXE_DIR/src/gcc.mk" <<'PY'
-          import re, sys
+          python3 - "$MXE_DIR" <<'PY'
+          import os, re, subprocess, sys
 
-          path = sys.argv[1]
-          with open(path, "r", encoding="utf-8") as f:
-              text = f.read()
+          mxe_dir = sys.argv[1]
+          tracked = subprocess.check_output(
+              ["git", "-C", mxe_dir, "ls-files", "*.mk"],
+              text=True,
+          ).splitlines()
 
-          pattern = re.compile(r'^([ \t]*)--enable-threads=win32([ \t]*\\)?[ \t]*$', re.M)
-          matches = list(pattern.finditer(text))
-          if not matches:
-              sys.exit("ERRO: linha '--enable-threads=win32' não encontrada em src/gcc.mk")
+          patched_files = []
+          line_pat = re.compile(r'^([ \t]*)--disable-win32-registry([ \t]*\\)?[ \t]*$', re.M)
+          inline_pat = re.compile(r'^(?!\s*#)(.*--disable-win32-registry)(?=\s|\\|$)', re.M)
 
-          def repl(m):
-              indent = m.group(1)
-              return (
-                  f"{indent}--enable-threads=win32 \\\n"
-                  f"{indent}--with-arch=prescott \\\n"
-                  f"{indent}--with-tune=prescott \\\n"
-                  f"{indent}--with-fpmath=sse" + (m.group(2) or "")
-              )
+          for rel in tracked:
+              path = os.path.join(mxe_dir, rel)
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
 
-          new_text = pattern.sub(repl, text)
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(new_text)
+              if "--disable-win32-registry" not in text:
+                  continue
+              if "--enable-languages" not in text and "enable-threads" not in text:
+                  continue
 
-          print(f"Patch aplicado em {len(matches)} ocorrência(s) em src/gcc.mk")
+              if line_pat.search(text):
+                  def repl(m):
+                      indent = m.group(1)
+                      cont = m.group(2) or ""
+                      return (
+                          f"{indent}--disable-win32-registry \\\n"
+                          f"{indent}--with-arch=prescott \\\n"
+                          f"{indent}--with-tune=prescott \\\n"
+                          f"{indent}--with-fpmath=sse{cont}"
+                      )
+                  new_text = line_pat.sub(repl, text)
+              else:
+                  new_text = inline_pat.sub(
+                      r'\1 --with-arch=prescott --with-tune=prescott --with-fpmath=sse',
+                      text,
+                  )
+
+              if new_text != text:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(new_text)
+                  patched_files.append(rel)
+
+          if not patched_files:
+              print("ERRO: nenhum ficheiro .mk do GCC encontrado com '--disable-win32-registry'.")
+              print("=== Ficheiros *gcc*.mk ===")
+              subprocess.run(["git", "-C", mxe_dir, "ls-files", "*gcc*.mk"])
+              print("=== Ocorrências de enable-languages ===")
+              subprocess.run(["git", "-C", mxe_dir, "grep", "-n", "enable-languages", "--", "*.mk"])
+              sys.exit(1)
+
+          print("Ficheiros GCC alterados:")
+          for f in patched_files:
+              print(f"  - {f}")
           PY
 
-          git -C "$MXE_DIR" diff src/gcc.mk
+          git -C "$MXE_DIR" diff
 
           cat > "$MXE_DIR/settings.mk" <<'EOF'
           MXE_TARGETS := i686-w64-mingw32.static
