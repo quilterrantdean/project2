@@ -18,8 +18,8 @@ jobs:
       MXE_DIR: ${{ github.workspace }}/mxe
       MXE_PKGS: >-
         cc sdl2 sdl2_net zlib libpng jpeg giflib ogg vorbis flac
-        libmad libmpeg2 faad2 theora a52dec libvpx freetype fribidi
-        libmikmod libmpcdec
+        libmad libmpeg2 faad2 theora a52dec libvpx freetype-bootstrap
+        fribidi libmikmod libmpcdec
 
     steps:
       - name: Checkout do repositório (para hashFiles da cache)
@@ -123,6 +123,18 @@ jobs:
           # Passado também na linha de comando para sobrepor eventuais ':=' nos plugins
           make -C "$MXE_DIR" MXE_GCC_THREADS=win32 $MXE_PKGS
           rm -rf "$MXE_DIR"/tmp-*
+
+      - name: Mostrar logs do MXE em caso de erro
+        if: failure()
+        run: |
+          if [ -d "$MXE_DIR/log" ]; then
+            find "$MXE_DIR/log" -maxdepth 1 -type f -printf '%T@ %p\n' \
+              | sort -rn | head -n 3 | cut -d' ' -f2- \
+              | while IFS= read -r f; do
+                  echo "=== $f (últimas 120 linhas) ==="
+                  tail -n 120 "$f" || true
+                done
+          fi
 
       - name: Verificar defaults Prescott e win32 threads no GCC alvo
         run: |
