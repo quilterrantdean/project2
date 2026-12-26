@@ -22,22 +22,26 @@ jobs:
         libmikmod libmpcdec
 
     steps:
-      - name: Instalar dependências do sistema (MXE)
+      - name: Checkout do repositório (para hashFiles da cache)
+        uses: actions/checkout@v6
+
+      - name: Instalar dependências do sistema (MXE e empacotamento)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            autoconf automake autopoint bash bison bzip2 flex g++ g++-multilib \
-            gettext git gperf intltool libc6-dev-i386 libgdk-pixbuf2.0-dev \
-            libltdl-dev libssl-dev libtool-bin libxml-parser-perl lzip make \
-            nasm openssl p7zip-full patch perl pkg-config python3 python3-mako \
-            python-is-python3 ruby sed unzip wget xz-utils zip
+            autoconf automake autopoint bash bison bzip2 dos2unix flex g++ \
+            g++-multilib gettext git gperf intltool libc6-dev-i386 \
+            libgdk-pixbuf2.0-dev libltdl-dev libssl-dev libtool-bin \
+            libxml-parser-perl lzip make nasm openssl p7zip-full patch perl \
+            pkg-config python3 python3-mako python-is-python3 ruby sed unzip \
+            wget xz-utils zip
 
-      - name: Restaurar cache do MXE
+      - name: Restaurar cache do MXE (genérico, win32 threads)
         id: cache-mxe
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.MXE_DIR }}
-          key: mxe-xp-ubuntu2404-i686-${{ hashFiles('.github/workflows/build-scummvm-xp.yml') }}
+          key: mxe-xp-win32-ubuntu2404-i686-${{ hashFiles('.github/workflows/build-scummvm-xp.yml') }}
 
       - name: Clonar e compilar toolchain MXE (target XP 32-bit, win32 threads)
         run: |
@@ -48,16 +52,30 @@ jobs:
           cat > "$MXE_DIR/settings.mk" <<'EOF'
           MXE_TARGETS := i686-w64-mingw32.static
           MXE_USE_CCACHE :=
+          MXE_GCC_THREADS := win32
           JOBS := $(shell nproc)
           mingw-w64-headers_CONFIGURE_OPTS := --with-default-win32-winnt=0x0501
           EOF
 
-          # Se já existir em cache, o make ignora pacotes já concluídos
-          make -C "$MXE_DIR" $MXE_PKGS
+          # Passado também na linha de comando para sobrepor eventuais ':=' nos plugins
+          make -C "$MXE_DIR" MXE_GCC_THREADS=win32 $MXE_PKGS
           rm -rf "$MXE_DIR"/tmp-*
+
+      - name: Verificar win32 threads no GCC alvo
+        run: |
+          export PATH="$MXE_DIR/usr/bin:$PATH"
+          "${TARGET}-gcc" -v
+          echo "=== Target flags por defeito ==="
+          "${TARGET}-gcc" -Q --help=target | grep -E "march=|mtune=|mfpmath=|msse2|msse3"
+
+          if ! "${TARGET}-gcc" -v 2>&1 | grep -q "Thread model: win32"; then
+            echo "ERRO: GCC alvo não ficou configurado com Thread model: win32."
+            exit 1
+          fi
 
       - name: Clonar ScummVM
         run: |
+          rm -rf scummvm
           git clone --depth 1 --branch "${{ inputs.scummvm_ref }}" \
             https://github.com/scummvm/scummvm.git scummvm
 
@@ -83,42 +101,47 @@ jobs:
             --disable-updates
 
           make -j"$(nproc)"
+          rm -rf "$GITHUB_WORKSPACE/dist-xp"
           make win32dist-mingw DESTDIR="$GITHUB_WORKSPACE/dist-xp"
           "${TARGET}-strip" "$GITHUB_WORKSPACE/dist-xp/scummvm.exe"
 
-      - name: Verificar compatibilidade Windows XP (imports e subsystem)
+      - name: Verificar compatibilidade Windows XP e estatísticas para comparação
         run: |
           export PATH="$MXE_DIR/usr/bin:$PATH"
           EXE="$GITHUB_WORKSPACE/dist-xp/scummvm.exe"
 
           "${TARGET}-objdump" -f "$EXE"
+          ls -lh "$EXE"
           echo "=== DLLs importadas ==="
           "${TARGET}-objdump" -p "$EXE" | grep "DLL Name:" | sort -u
 
-          # Falha se depender de UCRT em vez de MSVCRT
           if "${TARGET}-objdump" -p "$EXE" | grep -qiE "api-ms-win-crt|ucrtbase"; then
             echo "ERRO: binário ligado a UCRT (incompatível com XP limpo)."
             exit 1
           fi
 
-          # Falha se existir importação explícita de APIs Vista+
           VISTA_APIS="GetTickCount64|InitializeCriticalSectionEx|AcquireSRWLock|InitOnceExecuteOnce|WakeAllConditionVariable|WakeConditionVariable|SleepConditionVariable|K32GetProcessMemoryInfo|SetThreadErrorMode|GetFinalPathNameByHandle|LCIDToLocaleName|LocaleNameToLCID"
           if "${TARGET}-objdump" -p "$EXE" | grep -E "$VISTA_APIS"; then
             echo "ERRO: detectada API exclusiva do Windows Vista ou superior."
             exit 1
           fi
 
+          echo "=== Contagem aproximada de instruções com registos %xmm ==="
+          "${TARGET}-objdump" -d "$EXE" | grep -c '%xmm' || true
+
           echo "OK: sem imports Vista+ nem UCRT detectados."
 
       - name: Empacotar artefacto
         run: |
           cd "$GITHUB_WORKSPACE"
+          rm -rf "scummvm-${{ inputs.scummvm_ref }}-winxp-prescott" \
+                 "scummvm-${{ inputs.scummvm_ref }}-winxp-prescott.zip"
           mv dist-xp "scummvm-${{ inputs.scummvm_ref }}-winxp-prescott"
           zip -r "scummvm-${{ inputs.scummvm_ref }}-winxp-prescott.zip" \
             "scummvm-${{ inputs.scummvm_ref }}-winxp-prescott"
 
       - name: Publicar artefacto
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: scummvm-${{ inputs.scummvm_ref }}-winxp-prescott
           path: scummvm-${{ inputs.scummvm_ref }}-winxp-prescott.zip
