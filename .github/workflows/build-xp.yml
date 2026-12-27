@@ -16,13 +16,15 @@ jobs:
     env:
       TARGET: i686-w64-mingw32.static
       MXE_DIR: ${{ github.workspace }}/mxe
+      # Só incrementar MXE_CACHE_REV quando alterar MXE_PKGS ou a configuração do MXE/GCC
+      MXE_CACHE_REV: v1
       MXE_PKGS: >-
         cc sdl2 sdl2_net zlib libpng jpeg giflib ogg vorbis flac
         libmad libmpeg2 faad2 theora a52dec libvpx freetype-bootstrap
         fribidi libmikmod libmpcdec
 
     steps:
-      - name: Checkout do repositório (para hashFiles da cache)
+      - name: Checkout do repositório
         uses: actions/checkout@v6
 
       - name: Instalar dependências do sistema (MXE e empacotamento)
@@ -41,14 +43,63 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ env.MXE_DIR }}
-          key: mxe-xp-win32-ubuntu2404-i686-${{ hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') }}
+          key: mxe-xp-win32-ubuntu2404-i686-${{ env.MXE_CACHE_REV }}
           restore-keys: |
             mxe-xp-win32-ubuntu2404-i686-
 
       - name: Clonar e compilar toolchain MXE (target XP 32-bit, win32 threads)
         run: |
+          export PATH="$MXE_DIR/usr/bin:$PATH"
+          STAMP="$MXE_DIR/.mxe-build-stamp"
+          EXPECTED_TOOLCHAIN="target=$TARGET|threads=win32|mode=generic|winnt=0x0501|arch=default"
+          INSTALLED_DIR="$MXE_DIR/usr/$TARGET/installed"
+
+          # Verifica se o GCC em cache já corresponde à configuração pedida
+          gcc_ok=0
+          if [ -x "$MXE_DIR/usr/bin/${TARGET}-gcc" ] && \
+             "$MXE_DIR/usr/bin/${TARGET}-gcc" -v 2>&1 | grep -q "Thread model: win32" && \
+             ! "$MXE_DIR/usr/bin/${TARGET}-gcc" -Q --help=target | grep -qE "march=.*prescott"; then
+            gcc_ok=1
+          fi
+
+          # Verifica o stamp (se ainda não existir, aceita cache legada válida uma vez)
+          toolchain_ok=0
+          if [ "$gcc_ok" -eq 1 ]; then
+            if [ ! -f "$STAMP" ] || [ "$(head -n 1 "$STAMP")" = "$EXPECTED_TOOLCHAIN" ]; then
+              toolchain_ok=1
+            fi
+          fi
+
+          # Verifica pacotes instalados sem tocar em *.mk
+          missing=""
+          for pkg in $MXE_PKGS; do
+            stamp_pkg="$pkg"
+            [ "$pkg" = "cc" ] && stamp_pkg="gcc"
+            if [ ! -f "$INSTALLED_DIR/$stamp_pkg" ]; then
+              missing="$missing $pkg"
+            fi
+          done
+
+          if [ "$toolchain_ok" -eq 1 ] && [ -z "$missing" ]; then
+            printf '%s\npkgs=%s\nrev=%s\n' "$EXPECTED_TOOLCHAIN" "$MXE_PKGS" "$MXE_CACHE_REV" > "$STAMP"
+            echo "Cache MXE válida (toolchain + todos os pacotes presentes). A saltar build sem tocar em *.mk."
+            exit 0
+          fi
+
+          if [ "$toolchain_ok" -eq 1 ] && [ -n "$missing" ]; then
+            echo "Toolchain válida em cache; a compilar apenas pacote(s) em falta:$missing"
+            make -C "$MXE_DIR" MXE_GCC_THREADS=win32 $missing
+            rm -rf "$MXE_DIR"/tmp-*
+            printf '%s\npkgs=%s\nrev=%s\n' "$EXPECTED_TOOLCHAIN" "$MXE_PKGS" "$MXE_CACHE_REV" > "$STAMP"
+            exit 0
+          fi
+
+          echo "A preparar e compilar toolchain MXE completa..."
           if [ ! -d "$MXE_DIR/.git" ]; then
             git clone --depth 1 https://github.com/mxe/mxe.git "$MXE_DIR"
+          else
+            # Limpa instalação anterior mantendo tarballs em pkg/ e histórico git
+            rm -rf "$MXE_DIR/usr" "$STAMP"
           fi
 
           cat > "$MXE_DIR/settings.mk" <<'EOF'
@@ -62,6 +113,7 @@ jobs:
           # Passado também na linha de comando para sobrepor eventuais ':=' nos plugins
           make -C "$MXE_DIR" MXE_GCC_THREADS=win32 $MXE_PKGS
           rm -rf "$MXE_DIR"/tmp-*
+          printf '%s\npkgs=%s\nrev=%s\n' "$EXPECTED_TOOLCHAIN" "$MXE_PKGS" "$MXE_CACHE_REV" > "$STAMP"
 
       - name: Mostrar logs do MXE em caso de erro
         if: failure()
@@ -178,6 +230,44 @@ jobs:
           rm -rf scummvm
           git clone --depth 1 --branch "${{ inputs.scummvm_ref }}" \
             https://github.com/scummvm/scummvm.git scummvm
+
+      - name: Forçar OpenGL fixed-function (desactivar shaders GLSL na FX 5200)
+        run: |
+          python3 - "$GITHUB_WORKSPACE/scummvm/graphics/opengl/context.cpp" <<'PY'
+          import re, subprocess, sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          pat = re.compile(
+              r'^([ \t]*)debug[A-Za-z0-9_]*\s*\([^;]*?"OpenGL: Shader support: %d"\s*,\s*(?:[ \t]*\([ \t]*int[ \t]*\)[ \t]*)?([A-Za-z0-9_.>]*?)shadersSupported\b[^;]*\)\s*;',
+              re.M,
+          )
+          m = pat.search(text)
+          if not m:
+              print("ERRO: linha 'OpenGL: Shader support: %d' não encontrada em graphics/opengl/context.cpp")
+              subprocess.run(["grep", "-n", "Shader support", path])
+              sys.exit(1)
+
+          indent = m.group(1)
+          prefix = m.group(2)
+
+          patch_lines = [
+              f"{indent}// Forçar FixedPipeline (OpenGL fixed-function sem GLSL) para compatibilidade com FX 5200 / Cg 1.3",
+              f"{indent}{prefix}shadersSupported = false;",
+          ]
+          if f"{prefix}enginesShadersSupported" in text:
+              patch_lines.append(f"{indent}{prefix}enginesShadersSupported = false;")
+
+          new_text = text[:m.start()] + "\n".join(patch_lines) + "\n" + text[m.start():]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_text)
+
+          print(f"Patch aplicado em {path} (prefixo={prefix!r})")
+          PY
+
+          git -C scummvm diff graphics/opengl/context.cpp
 
       - name: Configurar e compilar ScummVM (Prescott + XP + FX 5200)
         run: |
