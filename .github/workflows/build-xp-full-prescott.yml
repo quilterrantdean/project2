@@ -247,6 +247,44 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.scummvm_ref }}" \
             https://github.com/scummvm/scummvm.git scummvm
 
+      - name: Forçar OpenGL fixed-function (desactivar shaders GLSL na FX 5200)
+        run: |
+          python3 - "$GITHUB_WORKSPACE/scummvm/graphics/opengl/context.cpp" <<'PY'
+          import re, subprocess, sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          pat = re.compile(
+              r'^([ \t]*)debug[A-Za-z0-9_]*\s*\([^;]*?"OpenGL: Shader support: %d"\s*,\s*(?:[ \t]*\([ \t]*int[ \t]*\)[ \t]*)?([A-Za-z0-9_.>]*?)shadersSupported\b[^;]*\)\s*;',
+              re.M,
+          )
+          m = pat.search(text)
+          if not m:
+              print("ERRO: linha 'OpenGL: Shader support: %d' não encontrada em graphics/opengl/context.cpp")
+              subprocess.run(["grep", "-n", "Shader support", path])
+              sys.exit(1)
+
+          indent = m.group(1)
+          prefix = m.group(2)
+
+          patch_lines = [
+              f"{indent}// Forçar FixedPipeline (OpenGL fixed-function sem GLSL) para compatibilidade com FX 5200 / Cg 1.3",
+              f"{indent}{prefix}shadersSupported = false;",
+          ]
+          if f"{prefix}enginesShadersSupported" in text:
+              patch_lines.append(f"{indent}{prefix}enginesShadersSupported = false;")
+
+          new_text = text[:m.start()] + "\n".join(patch_lines) + "\n" + text[m.start():]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_text)
+
+          print(f"Patch aplicado em {path} (prefixo={prefix!r})")
+          PY
+
+          git -C scummvm diff graphics/opengl/context.cpp
+
       - name: Configurar e compilar ScummVM (Prescott + XP + FX 5200)
         run: |
           export PATH="$MXE_DIR/usr/bin:$PATH"
