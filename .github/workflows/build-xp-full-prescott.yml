@@ -41,7 +41,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ env.MXE_DIR }}
-          key: mxe-xp-full-prescott-win32-ubuntu2404-i686-${{ hashFiles('.github/workflows/build-scummvm-xp-full-prescott.yml') }}
+          key: mxe-xp-full-prescott-win32-ubuntu2404-i686-${{ hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') }}
+          restore-keys: |
+            mxe-xp-full-prescott-win32-ubuntu2404-i686-
 
       - name: Clonar, configurar GCC para Prescott e compilar toolchain MXE
         run: |
@@ -153,6 +155,92 @@ jobs:
             exit 1
           fi
 
+      - name: Compilar shim Windows XP (GetThreadId via NtQueryInformationThread)
+        run: |
+          export PATH="$MXE_DIR/usr/bin:$PATH"
+
+          cat > "$GITHUB_WORKSPACE/xp_compat.c" <<'EOF'
+          #define WIN32_LEAN_AND_MEAN
+          #include <windows.h>
+
+          typedef LONG (WINAPI *PFN_NtQueryInformationThread)(
+              HANDLE ThreadHandle,
+              ULONG ThreadInformationClass,
+              PVOID ThreadInformation,
+              ULONG ThreadInformationLength,
+              PULONG ReturnLength
+          );
+
+          typedef DWORD (WINAPI *PFN_GetThreadId)(HANDLE Thread);
+
+          typedef struct _XP_CLIENT_ID {
+              HANDLE UniqueProcess;
+              HANDLE UniqueThread;
+          } XP_CLIENT_ID;
+
+          typedef struct _XP_THREAD_BASIC_INFORMATION {
+              LONG ExitStatus;
+              PVOID TebBaseAddress;
+              XP_CLIENT_ID ClientId;
+              ULONG_PTR AffinityMask;
+              LONG Priority;
+              LONG BasePriority;
+          } XP_THREAD_BASIC_INFORMATION;
+
+          static DWORD WINAPI xp_compat_GetThreadId(HANDLE hThread) {
+              static LONG state = 0; /* 0 = não inicializado, 1 = a inicializar, 2 = pronto */
+              static PFN_GetThreadId pfn_gti = NULL;
+              static PFN_NtQueryInformationThread pfn_qit = NULL;
+
+              if (!hThread) {
+                  return 0;
+              }
+
+              if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+                  HMODULE hKernel = GetModuleHandleA("kernel32.dll");
+                  HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+                  if (hKernel) {
+                      pfn_gti = (PFN_GetThreadId)(ULONG_PTR)GetProcAddress(hKernel, "GetThreadId");
+                  }
+                  if (hNtdll) {
+                      pfn_qit = (PFN_NtQueryInformationThread)(ULONG_PTR)GetProcAddress(hNtdll, "NtQueryInformationThread");
+                  }
+                  InterlockedExchange(&state, 2);
+              } else {
+                  while (InterlockedCompareExchange(&state, 2, 2) != 2) {
+                      Sleep(0);
+                  }
+              }
+
+              if (pfn_gti) {
+                  return pfn_gti(hThread);
+              }
+              if (pfn_qit) {
+                  XP_THREAD_BASIC_INFORMATION tbi;
+                  if (pfn_qit(hThread, 0 /* ThreadBasicInformation */, &tbi, (ULONG)sizeof(tbi), NULL) >= 0) {
+                      return (DWORD)(ULONG_PTR)tbi.ClientId.UniqueThread;
+                  }
+              }
+              return 0;
+          }
+
+          /* Sobrescreve __imp__GetThreadId@4 antes de libkernel32.a ser consultado */
+          DWORD (WINAPI *const xp_imp_GetThreadId)(HANDLE) __asm__("__imp__GetThreadId@4") = xp_compat_GetThreadId;
+
+          /* Cobre também eventuais referências directas sem dllimport */
+          DWORD WINAPI xp_fn_GetThreadId(HANDLE hThread) __asm__("_GetThreadId@4");
+          DWORD WINAPI xp_fn_GetThreadId(HANDLE hThread) {
+              return xp_compat_GetThreadId(hThread);
+          }
+          EOF
+
+          "${TARGET}-gcc" -std=gnu11 -O2 -march=prescott -mtune=prescott -mfpmath=sse \
+            -D_WIN32_WINNT=0x0501 -DWINVER=0x0501 \
+            -c "$GITHUB_WORKSPACE/xp_compat.c" -o "$GITHUB_WORKSPACE/xp_compat.o"
+
+          echo "=== Símbolos em xp_compat.o ==="
+          "${TARGET}-nm" "$GITHUB_WORKSPACE/xp_compat.o"
+
       - name: Clonar ScummVM
         run: |
           rm -rf scummvm
@@ -163,6 +251,7 @@ jobs:
         run: |
           export PATH="$MXE_DIR/usr/bin:$PATH"
           PREFIX="$MXE_DIR/usr/$TARGET"
+          XP_COMPAT_OBJ="$GITHUB_WORKSPACE/xp_compat.o"
 
           cd scummvm
           CFLAGS="-O2 -march=prescott -mtune=prescott -mfpmath=sse -pipe" \
@@ -180,36 +269,156 @@ jobs:
             --disable-sparkle \
             --disable-updates
 
+          # Liga xp_compat.o antes de $(LIBS)/-lkernel32 e fixa subsistema PE 5.1 (XP)
+          printf '\nLDFLAGS += -Wl,--major-subsystem-version,5,--minor-subsystem-version,1,--major-os-version,5,--minor-os-version,1 %s\n' \
+            "$XP_COMPAT_OBJ" >> config.mk
+
           make -j"$(nproc)"
           rm -rf "$GITHUB_WORKSPACE/dist-xp-full"
           make win32dist-mingw DESTDIR="$GITHUB_WORKSPACE/dist-xp-full"
           "${TARGET}-strip" "$GITHUB_WORKSPACE/dist-xp-full/scummvm.exe"
 
-      - name: Verificar compatibilidade Windows XP e estatísticas para comparação
+      - name: Gerar audit-xp.txt e verificar compatibilidade Windows XP
         run: |
           export PATH="$MXE_DIR/usr/bin:$PATH"
           EXE="$GITHUB_WORKSPACE/dist-xp-full/scummvm.exe"
+          AUDIT="$GITHUB_WORKSPACE/dist-xp-full/audit-xp.txt"
 
-          "${TARGET}-objdump" -f "$EXE"
-          ls -lh "$EXE"
-          echo "=== DLLs importadas ==="
-          "${TARGET}-objdump" -p "$EXE" | grep "DLL Name:" | sort -u
+          set +e
+          python3 - "$TARGET" "$EXE" "$AUDIT" <<'PY'
+          import re, subprocess, sys
 
-          if "${TARGET}-objdump" -p "$EXE" | grep -qiE "api-ms-win-crt|ucrtbase"; then
-            echo "ERRO: binário ligado a UCRT (incompatível com XP limpo)."
-            exit 1
-          fi
+          target, exe_path, audit_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
-          VISTA_APIS="GetTickCount64|InitializeCriticalSectionEx|AcquireSRWLock|InitOnceExecuteOnce|WakeAllConditionVariable|WakeConditionVariable|SleepConditionVariable|K32GetProcessMemoryInfo|SetThreadErrorMode|GetFinalPathNameByHandle|LCIDToLocaleName|LocaleNameToLCID"
-          if "${TARGET}-objdump" -p "$EXE" | grep -E "$VISTA_APIS"; then
-            echo "ERRO: detectada API exclusiva do Windows Vista ou superior."
-            exit 1
-          fi
+          ls_out = subprocess.check_output(["ls", "-lh", exe_path], text=True).strip()
+          objdump_p = subprocess.check_output([f"{target}-objdump", "-p", exe_path], text=True)
 
-          echo "=== Contagem aproximada de instruções com registos %xmm ==="
-          "${TARGET}-objdump" -d "$EXE" | grep -c '%xmm' || true
+          subsys_lines = []
+          major_subsys = None
+          minor_subsys = None
+          for key in ("MajorSubsystemVersion", "MinorSubsystemVersion", "MajorOSVersion", "MinorOSVersion", "Subsystem"):
+              m = re.search(rf"^\s*{key}\s+(.+)$", objdump_p, re.M)
+              if m:
+                  val = m.group(1).strip()
+                  subsys_lines.append(f"{key}\t{val}")
+                  if key == "MajorSubsystemVersion":
+                      major_subsys = int(val)
+                  elif key == "MinorSubsystemVersion":
+                      minor_subsys = int(val)
 
-          echo "OK: sem imports Vista+ nem UCRT detectados."
+          dlls = []
+          imports = []
+          in_imports = False
+          current_dll = None
+          for line in objdump_p.splitlines():
+              if "The Import Tables" in line:
+                  in_imports = True
+                  continue
+              if not in_imports:
+                  continue
+              if re.match(r"^(The |PE File Base Relocations|There is )", line):
+                  break
+              m_dll = re.match(r"^\s*DLL Name:\s*(\S+)", line)
+              if m_dll:
+                  current_dll = m_dll.group(1)
+                  dlls.append(current_dll)
+                  continue
+              if current_dll:
+                  m_fn = re.match(r"^\s*[0-9a-fA-F]+\s+(\d+|<none>)\s+(\S+)", line)
+                  if m_fn and m_fn.group(2) != "<none>":
+                      imports.append((current_dll, m_fn.group(2)))
+
+          dlls_sorted = sorted(set(dlls))
+          ucrt_dlls = [d for d in dlls_sorted if re.search(r"api-ms-win-crt|ucrtbase", d, re.I)]
+          funcs_s = sorted(set(f"{d}: {fn}" for d, fn in imports if fn.endswith("_s")))
+
+          vista_pat = re.compile(
+              r"^(GetThreadId|GetProcessId|GetProcessIdOfThread|GetTickCount64|"
+              r"InitializeCriticalSectionEx|AcquireSRWLock.*|ReleaseSRWLock.*|"
+              r"InitializeSRWLock|TryAcquireSRWLock.*|InitOnce.*|"
+              r"InitializeConditionVariable|WakeAllConditionVariable|"
+              r"WakeConditionVariable|SleepConditionVariable.*|"
+              r"FlsAlloc|FlsFree|FlsGetValue|FlsSetValue|"
+              r"CreateSymbolicLink.*|GetFinalPathNameByHandle.*|"
+              r"K32.*|SetThreadErrorMode|GetErrorMode|"
+              r"LCIDToLocaleName|LocaleNameToLCID|QueryFullProcessImageName.*|"
+              r"GetFileInformationByHandleEx|SetFileInformationByHandle|"
+              r"GetCurrentProcessorNumber|GetLogicalProcessorInformation.*|"
+              r"GetSystemTimePreciseAsFileTime|GetNumaHighestNodeNumber|"
+              r"CancelIoEx|CompareStringEx|GetLocaleInfoEx|SetThreadStackGuarantee|"
+              r"inet_ntop|inet_pton|InetNtop.*|InetPton.*)$"
+          )
+          bad_apis = sorted(set(f"{d}: {fn}" for d, fn in imports if vista_pat.match(fn)))
+
+          kernel32_imports = sorted(set(fn for d, fn in imports if d.lower() == "kernel32.dll"))
+          msvcrt_imports = sorted(set(fn for d, fn in imports if d.lower() == "msvcrt.dll"))
+
+          dis = subprocess.Popen([f"{target}-objdump", "-d", exe_path], stdout=subprocess.PIPE, text=True)
+          xmm_count = 0
+          for line in dis.stdout:
+              if "%xmm" in line:
+                  xmm_count += 1
+          dis.wait()
+
+          out = []
+          out.append("=== Tamanho ===")
+          out.append(ls_out)
+          out.append("")
+          out.append("=== Subsistema PE ===")
+          out.extend(subsys_lines if subsys_lines else ["N/D"])
+          out.append("")
+          out.append("=== DLLs importadas ===")
+          out.extend(f"\tDLL Name: {d}" for d in dlls_sorted)
+          out.append("")
+          out.append("=== Funcoes *_s importadas no .exe ===")
+          out.extend(funcs_s if funcs_s else ["NENHUMA"])
+          out.append("")
+          out.append("=== APIs Windows 2003+/Vista+ detectadas ===")
+          out.extend(bad_apis if bad_apis else ["NENHUMA"])
+          out.append("")
+          out.append("=== UCRT detectado ===")
+          out.extend(ucrt_dlls if ucrt_dlls else ["NENHUM"])
+          out.append("")
+          out.append("=== Contagem aproximada de instrucoes %xmm ===")
+          out.append(str(xmm_count))
+          out.append("")
+          out.append(f"=== Imports de KERNEL32.dll ({len(kernel32_imports)}) ===")
+          out.extend(f"\t{fn}" for fn in kernel32_imports)
+          out.append("")
+          out.append(f"=== Imports de msvcrt.dll ({len(msvcrt_imports)}) ===")
+          out.extend(f"\t{fn}" for fn in msvcrt_imports)
+          out.append("")
+
+          with open(audit_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(out))
+
+          failed = False
+          if major_subsys is None or major_subsys > 5 or (major_subsys == 5 and (minor_subsys or 0) > 1):
+              print("ERRO: Subsistema PE superior a 5.1 (Windows XP).")
+              failed = True
+          if ucrt_dlls:
+              print("ERRO: binário ligado a UCRT (incompatível com XP limpo).")
+              failed = True
+          if funcs_s:
+              print("ERRO: detectada(s) função(ões) *_s importada(s) no .exe.")
+              failed = True
+          if bad_apis:
+              print("ERRO: detectada(s) API(s) exclusiva(s) do Windows 2003+/Vista+.")
+              failed = True
+
+          sys.exit(1 if failed else 0)
+          PY
+          rc=$?
+          set -e
+
+          cat "$AUDIT"
+          {
+            echo '```text'
+            cat "$AUDIT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$rc"
 
       - name: Empacotar artefacto
         run: |
